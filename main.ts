@@ -17,6 +17,18 @@
 //     if the plateau fails — a beam search over improving/neutral
 //     flips that explores many flat paths in parallel (this cracks
 //     puzzles the plateau DFS cannot, e.g. practice i010).
+//   Round-3 fixes (4 Dec 2026, after the submitted entry TIMED OUT
+//   on the server at 60.012 s): BP damping 0.3 -> 0.15 (same beliefs,
+//   ~30% less BP time); a BP filter (0.95) in plateau + beam skips
+//   flips BP is near-certain against — this prunes pure-noise
+//   candidates, so the plateau solves i007 in 626 nodes instead of
+//   1065 and the beam needs 65 expansions for i010 instead of 8325;
+//   plateau stops after 1200 nodes without improvement (i007 solves
+//   at node 1065, so the limit stays above that); the beam starts
+//   from the plateau's best grid (not the greedy grid) and its
+//   expansion cap is 8000; beam candidates are lightweight records
+//   (grids materialized only for survivors). Total wall on this VM:
+//   ~13 s (was 34.6 s) for grade-local 900,000 on practice.
 // Work is counted in line solves (small puzzles) and plateau nodes
 // (big puzzles) and capped per puzzle; if the budget runs out the best
 // partial grid is written out (unknown -> '.'), so the answer is
@@ -679,6 +691,10 @@ function greedyFast(W, H, rows, cols, grid, sc, maxRounds = 500) {
       for (let i = 0; i < W; i++) sc.rowBuf[i] = grid[y * W + i];
       sc.rowBuf[x] = nw;
       const rd = lineDistFast(sc.rowBuf.subarray(0, W), rows[y], sc);
+      // Early skip (exact): cd >= 0, so if the row alone already worsens
+      // by more than the column's whole current distance, delta > 0
+      // whatever the column does — skip the column evaluation.
+      if (rd - rowDist[y] > colDist[x]) continue;
       for (let i = 0; i < H; i++) sc.colBuf[i] = grid[i * W + x];
       sc.colBuf[y] = nw;
       const cd = lineDistFast(sc.colBuf.subarray(0, H), cols[x], sc);
@@ -705,6 +721,7 @@ function plateauFast(W, H, rows, cols, startGrid, beliefs, opts = {}) {
   const maxNodes = opts.maxNodes ?? 2500;
   const maxDepth = opts.maxDepth ?? 14;
   const uphillBudget = opts.uphillBudget ?? 1;
+  const PL_FILTER = 0.95; // BP filter: skip flips BP is near-certain against
   const maxL = Math.max(W, H);
   let maxK = 0;
   for (const c of rows) maxK = Math.max(maxK, c.length);
@@ -713,7 +730,14 @@ function plateauFast(W, H, rows, cols, startGrid, beliefs, opts = {}) {
   const grid = new Int8Array(startGrid);
   const { e: startE, rowDist, colDist } = distancesFast(W, H, rows, cols, grid, sc);
   let nodes = 0;
+  let bestEnergy = startE;
+  let bestGrid = grid.slice();
+  let lastImproveNode = 0;
   const visited = new Set();
+  const STAG_LIMIT = 1200; // stop if no improvement for this many nodes:
+  // plateau energy is flat for long stretches then drops to 0 (i007
+  // solved at node 1065 with no prior improvement), so the limit must
+  // stay above that; 1200 keeps i007 and cuts the hopeless thrash.
   const trail = [];
   const key = () => [...trail].sort((a, b) => a - b).join(',');
   const endorsed = (c, nw) => {
@@ -724,6 +748,7 @@ function plateauFast(W, H, rows, cols, startGrid, beliefs, opts = {}) {
   const dfs = (energy, depth, uphillUsed) => {
     if (energy === 0) return true;
     if (depth >= maxDepth || nodes >= maxNodes) return false;
+    if (nodes - lastImproveNode > STAG_LIMIT) return false;
     nodes++;
     const k = key();
     if (visited.has(k)) return false;
@@ -734,17 +759,26 @@ function plateauFast(W, H, rows, cols, startGrid, beliefs, opts = {}) {
       const x = c % W;
       if (rowDist[y] === 0 && colDist[x] === 0) continue;
       const nw = grid[c] === FILLED ? EMPTY : FILLED;
+      // Optional BP filter (see beam): skip flips BP is near-certain
+      // against (belief for the new value < 1 - PL_FILTER).
+      if (PL_FILTER < 1) {
+        const b = beliefs[c];
+        const pNew = nw === FILLED ? b : 1 - b;
+        if (pNew < 1 - PL_FILTER) continue;
+      }
       for (let i = 0; i < W; i++) sc.rowBuf[i] = grid[y * W + i];
       sc.rowBuf[x] = nw;
       const rd = lineDistFast(sc.rowBuf.subarray(0, W), rows[y], sc);
+      // Early skip (exact): cd >= 0, so a row worsening bigger than the
+      // column's whole current distance already proves delta > 0.
+      if (rd - rowDist[y] > colDist[x]) continue;
       for (let i = 0; i < H; i++) sc.colBuf[i] = grid[i * W + x];
       sc.colBuf[y] = nw;
       const cd = lineDistFast(sc.colBuf.subarray(0, H), cols[x], sc);
       const delta = (rd + cd) - (rowDist[y] + colDist[x]);
-      cands.push({ c, x, y, delta, rd, cd });
+      cands.push({ c, x, y, delta, rd, cd, end: endorsed(c, nw) });
     }
-    cands.sort((a, b) => (a.delta - b.delta) ||
-      (endorsed(b.c, grid[b.c] === FILLED ? EMPTY : FILLED) - endorsed(a.c, grid[a.c] === FILLED ? EMPTY : FILLED)));
+    cands.sort((a, b) => (a.delta - b.delta) || (b.end - a.end));
     for (const f of cands) {
       if (f.delta > 1) continue;
       if (f.delta > 0 && uphillUsed + f.delta > uphillBudget) continue;
@@ -756,7 +790,9 @@ function plateauFast(W, H, rows, cols, startGrid, beliefs, opts = {}) {
       rowDist[y] = f.rd;
       colDist[x] = f.cd;
       trail.push(f.c);
-      if (dfs(energy + f.delta, depth + 1, uphillUsed + Math.max(0, f.delta))) return true;
+      const ne = energy + f.delta;
+      if (ne < bestEnergy) { bestEnergy = ne; bestGrid = grid.slice(); lastImproveNode = nodes; }
+      if (dfs(ne, depth + 1, uphillUsed + Math.max(0, f.delta))) return true;
       trail.pop();
       grid[f.c] = grid[f.c] === FILLED ? EMPTY : FILLED;
       rowDist[y] = oldRd;
@@ -766,28 +802,31 @@ function plateauFast(W, H, rows, cols, startGrid, beliefs, opts = {}) {
     return false;
   };
   const solved = dfs(startE, 0, 0);
-  return { solved, grid, nodes };
+  return { solved, grid: solved ? grid : bestGrid, nodes, bestEnergy };
 }
 
 // Beam search over improving/neutral flips (repair stage 2, added in
-// the round-2 improvement, 2 Dec 2026). From the greedy grid, keep a
-// beam of the most promising states (scored by energy, then by how
-// much the grid disagrees with the BP beliefs) and expand every
-// improving or neutral single flip in a violated line. Unlike the
-// plateau DFS (depth-first, one path at a time), the beam explores
-// many plateaus in parallel, so it can follow a path that keeps the
-// energy flat for several flips before it drops — that is how it
-// cracks puzzles the plateau search cannot (practice i010: solved at
-// depth 6, ~11k expansions). Deterministic: fixed width/depth/
-// expansion cap, stable sort, no wall clock, no randomness. The
-// expansion cap (a node count) bounds the cost; states are deduped
-// by a two-part XOR hash of the whole grid (a single 32-bit hash
-// collides too easily at this volume).
+// the round-2 improvement, 2 Dec 2026; rewritten round 3 to use
+// lightweight candidates). From the greedy grid, keep a beam of the
+// most promising states (scored by energy, then by how much the grid
+// disagrees with the BP beliefs) and expand every improving or neutral
+// single flip in a violated line. Unlike the plateau DFS (depth-first,
+// one path at a time), the beam explores many plateaus in parallel, so
+// it can follow a path that keeps the energy flat for several flips
+// before it drops — that is how it cracks puzzles the plateau search
+// cannot (practice i010: solved at depth 6, ~11k expansions).
+// Deterministic: fixed width/depth/expansion cap, stable sort, no wall
+// clock, no randomness. The expansion cap (a node count) bounds the
+// cost; states are deduped by a two-part XOR hash of the whole grid (a
+// single 32-bit hash collides too easily at this volume).
+// Round-3 rewrite: candidates are lightweight records (parent + flipped
+// cell + new distances + score) — the full grid is materialized only
+// for the survivors of each depth, not for every candidate generated.
 // Returns {solved, grid, expansions, bestEnergy}.
 function beamSearch(W, H, rows, cols, startGrid, beliefs, sc, opts = {}) {
   const beamWidth = opts.beamWidth ?? 250;
   const maxDepth = opts.maxDepth ?? 30;
-  const maxExpansions = opts.maxExpansions ?? 12000;
+  const maxExpansions = opts.maxExpansions ?? 8000;
   const ch1 = (c, v) => Math.imul(c * 2 + v + 1, 2654435761) >>> 0;
   const ch2 = (c, v) => Math.imul(c * 2 + v + 1, 2246822519) >>> 0;
   const disagree = (gr) => {
@@ -814,11 +853,14 @@ function beamSearch(W, H, rows, cols, startGrid, beliefs, sc, opts = {}) {
     e: start.e,
     rowDist: start.rowDist,
     colDist: start.colDist,
-    score: start.e * 10000 + disagree(startGrid),
+    dis: disagree(startGrid),
     h1: sh1,
     h2: sh2,
   }];
   const seen = new Set([sh1 + ':' + sh2]);
+  const BP_FILTER = 0.95;
+  const beamSeenCell = new Uint16Array(W * H);
+  let beamStamp = 0;
   let expansions = 0;
   let bestEnergy = start.e;
   for (let depth = 0; depth < maxDepth; depth++) {
@@ -826,52 +868,80 @@ function beamSearch(W, H, rows, cols, startGrid, beliefs, sc, opts = {}) {
     for (const st of beam) {
       if (expansions >= maxExpansions) break;
       if (st.e === 0) return { solved: true, grid: st.grid, expansions, bestEnergy: 0 };
-      for (let c = 0; c < st.grid.length; c++) {
+      // Candidate cells = cells in violated rows or columns only
+      // (same set as the full-grid scan, but without scanning 4000
+      // cells per state). Dedupe with a stamp array.
+      const seenCell = beamSeenCell;
+      const stamp = ++beamStamp;
+      const evalCell = (c) => {
+        if (seenCell[c] === stamp) return;
+        seenCell[c] = stamp;
         const y = (c / W) | 0;
         const x = c % W;
-        if (st.rowDist[y] === 0 && st.colDist[x] === 0) continue;
         const nw = st.grid[c] === FILLED ? EMPTY : FILLED;
+        // Optional BP filter (env BEAM_BP_FILTER, e.g. 0.95): skip flips
+        // BP is near-certain AGAINST (belief for the new value < 1-f).
+        // A flip BP strongly opposes is almost never part of the fix.
+        if (BP_FILTER < 1) {
+          const b = beliefs[c];
+          const pNew = nw === FILLED ? b : 1 - b;
+          if (pNew < 1 - BP_FILTER) return;
+        }
         for (let i = 0; i < W; i++) sc.rowBuf[i] = st.grid[y * W + i];
         sc.rowBuf[x] = nw;
         const rd = lineDistFast(sc.rowBuf.subarray(0, W), rows[y], sc);
+        // Early skip (exact): cd >= 0, so a row worsening bigger than
+        // the column's whole current distance already proves delta > 0.
+        if (rd - st.rowDist[y] > st.colDist[x]) return;
         for (let i = 0; i < H; i++) sc.colBuf[i] = st.grid[i * W + x];
         sc.colBuf[y] = nw;
         const cd = lineDistFast(sc.colBuf.subarray(0, H), cols[x], sc);
         const delta = (rd + cd) - (st.rowDist[y] + st.colDist[x]);
-        if (delta > 0) continue;
+        if (delta > 0) return;
         const oldV = st.grid[c] === FILLED ? 1 : 0;
         const newV = 1 - oldV;
-        const gr = st.grid.slice();
-        gr[c] = newV === 1 ? FILLED : EMPTY;
         const h1 = (st.h1 ^ ch1(c, oldV) ^ ch1(c, newV)) >>> 0;
         const h2 = (st.h2 ^ ch2(c, oldV) ^ ch2(c, newV)) >>> 0;
         const h = h1 + ':' + h2;
-        if (seen.has(h)) continue;
+        if (seen.has(h)) return;
         seen.add(h);
-        const rd2 = st.rowDist.slice();
-        rd2[y] = rd;
-        const cd2 = st.colDist.slice();
-        cd2[x] = cd;
         const dScore = Math.abs(beliefs[c] - newV) - Math.abs(beliefs[c] - oldV);
         const ne = st.e + delta;
         if (ne < bestEnergy) bestEnergy = ne;
         next.push({
-          grid: gr,
-          e: ne,
-          rowDist: rd2,
-          colDist: cd2,
-          score: ne * 10000 + (st.score - st.e * 10000) + dScore,
-          h1,
-          h2,
+          parent: st, cell: c, x, y,
+          rd, cd, ne, dis: st.dis + dScore,
+          score: ne * 10000 + st.dis + dScore,
+          h1, h2, newV,
         });
         expansions++;
-        if (ne === 0) return { solved: true, grid: gr, expansions, bestEnergy: 0 };
+        if (ne === 0) {
+          const gr = st.grid.slice();
+          gr[c] = newV === 1 ? FILLED : EMPTY;
+          return { solved: true, grid: gr, expansions, bestEnergy: 0 };
+        }
+      };
+      for (let y = 0; y < H; y++) {
+        if (st.rowDist[y] === 0) continue;
+        for (let x = 0; x < W; x++) evalCell(y * W + x);
+      }
+      for (let x = 0; x < W; x++) {
+        if (st.colDist[x] === 0) continue;
+        for (let y = 0; y < H; y++) evalCell(y * W + x);
       }
       if (expansions >= maxExpansions) break;
     }
     if (next.length === 0) break;
     next.sort((a, b) => a.score - b.score);
-    beam = next.slice(0, beamWidth);
+    beam = next.slice(0, beamWidth).map((cand) => {
+      const gr = cand.parent.grid.slice();
+      gr[cand.cell] = cand.newV === 1 ? FILLED : EMPTY;
+      const rd2 = cand.parent.rowDist.slice();
+      rd2[cand.y] = cand.rd;
+      const cd2 = cand.parent.colDist.slice();
+      cd2[cand.x] = cand.cd;
+      return { grid: gr, e: cand.ne, rowDist: rd2, colDist: cd2, dis: cand.dis, h1: cand.h1, h2: cand.h2 };
+    });
   }
   return { solved: false, grid: beam.length ? beam[0].grid : startGrid, expansions, bestEnergy };
 }
@@ -891,7 +961,7 @@ function solveBig(W, H, rows, cols) {
   const status = solver.lineSolve(g0, null, null);
   if (status === 'solved') return { solved: true, grid: g0 };
   if (status === 'contradiction') return { solved: false, grid: g0 };
-  const bp = bpBeliefs(W, H, rows, cols, g0, 60, 0.3, 1e-3);
+  const bp = bpBeliefs(W, H, rows, cols, g0, 60, 0.15, 1e-3);
   if (bp.contradiction) return { solved: false, grid: g0 };
   const gFull = new Int8Array(W * H);
   for (let c = 0; c < g0.length; c++) {
@@ -904,9 +974,9 @@ function solveBig(W, H, rows, cols) {
   // Beam search over the plateau (round-2 improvement): explores many
   // flat paths in parallel instead of one depth-first path, which
   // cracks puzzles the plateau DFS cannot (practice i010).
-  const bs = beamSearch(W, H, rows, cols, g.grid, bp.beliefs, sc, { beamWidth: 250, maxDepth: 30, maxExpansions: 12000 });
+  const bs = beamSearch(W, H, rows, cols, ps.grid, bp.beliefs, sc, { beamWidth: 250, maxDepth: 30, maxExpansions: 8000 });
   if (bs.solved) return { solved: true, grid: bs.grid };
-  return { solved: false, grid: ps.grid };
+  return { solved: false, grid: bs.bestEnergy < ps.bestEnergy ? bs.grid : ps.grid };
 }
 
 
